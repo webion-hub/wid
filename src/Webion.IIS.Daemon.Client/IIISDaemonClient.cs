@@ -9,4 +9,9 @@ public interface IIISDaemonClient
     public IAppPoolsApi AppPools { get; }
     
     public Uri? BaseAddress { get; set; }
+
+    /// <summary>
+    /// Timeout of the underlying HTTP client. Set it before the first request.
+    /// </summary>
+    public TimeSpan Timeout { get; set; }
 }
