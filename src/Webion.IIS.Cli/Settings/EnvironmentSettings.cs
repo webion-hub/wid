@@ -13,6 +13,18 @@ public sealed class EnvironmentSettings
     public string LogDir { get; init; } = null!;
     public string? EnvFile { get; init; }
 
+    /// <summary>
+    /// Maximum request size accepted by the daemon deploy endpoint, in bytes.
+    /// The bundle is checked against it before the service is stopped.
+    /// Set to 0 to disable the check.
+    /// </summary>
+    public long MaxBundleSize { get; init; } = 50_000_000;
+
+    /// <summary>
+    /// Maximum duration of the bundle upload and extraction, in seconds.
+    /// </summary>
+    public int UploadTimeoutSeconds { get; init; } = 600;
+
 
     public string AppId => Base64Id.Serialize(AppPath);
 

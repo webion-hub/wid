@@ -1,5 +1,6 @@
-using System.IO.Compression;
 using System.Text.RegularExpressions;
+using Humanizer;
+using Humanizer.Bytes;
 using Microsoft.Extensions.Logging;
 using Refit;
 using Spectre.Console;
@@ -20,6 +21,18 @@ public sealed class DeployCommand : AsyncCommand<DeployCommandSettings>
     private readonly ICliApplicationLifetime _lifetime;
     private readonly ILogger<DeployCommand> _logger;
     private readonly ServiceBuilder _serviceBuilder;
+
+    /// <summary>
+    /// Room for the multipart headers wrapped around the zip in the deploy request.
+    /// </summary>
+    private const long MultipartOverheadBytes = 16 * 1024;
+
+    private static readonly TimeSpan ServiceCommandTimeout = TimeSpan.FromSeconds(100);
+
+    /// <summary>
+    /// True once the whole bundle has been sent to the daemon.
+    /// </summary>
+    private bool _bundleSent;
 
     public DeployCommand(IIISDaemonClient iis, ICliApplicationLifetime lifetime, ILogger<DeployCommand> logger, ServiceBuilder serviceBuilder)
     {
@@ -78,6 +91,28 @@ public sealed class DeployCommand : AsyncCommand<DeployCommandSettings>
         
         _iis.BaseAddress = env.DaemonAddress;
 
+        // Each call below has its own timeout (see ServiceCommandTimeout and upload_timeout_seconds),
+        // so the 100 s HttpClient default must not cut off large bundle uploads.
+        _iis.Timeout = Timeout.InfiniteTimeSpan;
+
+        // The bundle is built and checked before the service is stopped,
+        // so a bundle that cannot be deployed never takes the service down.
+        var ignores = await GetIgnoresAsync(service, settings);
+        using var bundle = AnsiConsole.Status().Start("Preparing bundle",
+            _ => DeployBundle.Create(service.BundleDir, ignores, _logger)
+        );
+
+        AnsiConsole.MarkupLine(Msg.Ok($"Bundle ready ({FormatBytes(bundle.Length)})"));
+
+        if (env.MaxBundleSize > 0 && bundle.Length + MultipartOverheadBytes > env.MaxBundleSize)
+        {
+            AnsiConsole.MarkupLine(Msg.Err(
+                $"Bundle is {FormatBytes(bundle.Length)}, the daemon accepts at most {FormatBytes(env.MaxBundleSize)}. Service not stopped."
+            ));
+            AnsiConsole.MarkupLine(Msg.Line("Reduce the bundle (see the ignore file) or raise max_bundle_size if the daemon allows it."));
+            return -1;
+        }
+
         var stopResult = await AnsiConsole.Status().StartAsync("Stopping service", 
             async _ => await StopAsync(env)
         );
@@ -85,29 +120,67 @@ public sealed class DeployCommand : AsyncCommand<DeployCommandSettings>
         if (stopResult != 0)
             return stopResult;
 
-        var uploadResult = await AnsiConsole.Progress()
-            .Columns([
-                new SpinnerColumn(),
-                new TaskDescriptionColumn(),
-                new DownloadedColumn(),
-                new PercentageColumn(),
-                new ElapsedTimeColumn(),
-                new TransferSpeedColumn(),
-            ])
-            .StartAsync(async ctx => await UploadAsync(settings, service, ctx, env));
-        
-        if (uploadResult != 0)
+        int uploadResult;
+        var daemonResponded = false;
+        try
+        {
+            uploadResult = await AnsiConsole.Progress()
+                .Columns([
+                    new SpinnerColumn(),
+                    new TaskDescriptionColumn(),
+                    new DownloadedColumn(),
+                    new PercentageColumn(),
+                    new ElapsedTimeColumn(),
+                    new TransferSpeedColumn(),
+                ])
+                .StartAsync(async ctx => await UploadAsync(settings, bundle, ctx, env));
+
+            daemonResponded = true;
+        }
+        catch (OperationCanceledException) when (_lifetime.CancellationToken.IsCancellationRequested)
+        {
+            AnsiConsole.MarkupLine(Msg.Err("Upload cancelled"));
+            uploadResult = -1;
+        }
+        catch (OperationCanceledException)
+        {
+            AnsiConsole.MarkupLine(Msg.Err($"Upload timed out after {env.UploadTimeoutSeconds}s (upload_timeout_seconds)"));
+            uploadResult = -1;
+        }
+        catch (Exception e)
+        {
+            _logger.LogDebug(e, "Upload failed");
+            AnsiConsole.MarkupLine(Msg.Err($"Upload failed: {Markup.Escape(e.Message)}"));
+            uploadResult = -1;
+        }
+
+        if (uploadResult != 0 && !daemonResponded && _bundleSent)
+        {
+            // The daemon received the whole bundle and may still be extracting it:
+            // starting the app now could lock files and break the extraction.
+            AnsiConsole.MarkupLine(Msg.Warn("The bundle was fully sent but the daemon did not answer: it may still be extracting it."));
+            AnsiConsole.MarkupLine(Msg.Warn("Service not restarted. Check the remote app, then run: wid services start"));
             return uploadResult;
+        }
+
+        if (uploadResult != 0)
+        {
+            await RestartAfterFailedUploadAsync(env, settings.ForceDelete);
+            return uploadResult;
+        }
 
         return await AnsiConsole.Status().StartAsync("Starting service",
-            async _ => await StartAsync(env)
+            async _ => await StartAsync(env, _lifetime.CancellationToken)
         );
     }
 
 
     private async Task<int> StopAsync(EnvironmentSettings env)
     {
-        var stopResponse = await _iis.Applications.StopAsync(env.SiteId, env.AppId, _lifetime.CancellationToken);
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.CancellationToken);
+        cts.CancelAfter(ServiceCommandTimeout);
+
+        var stopResponse = await _iis.Applications.StopAsync(env.SiteId, env.AppId, cts.Token);
         if (!stopResponse.IsSuccessStatusCode)
         {
             AnsiConsole.Write(ApiErrorControl.From(stopResponse));
@@ -118,9 +191,12 @@ public sealed class DeployCommand : AsyncCommand<DeployCommandSettings>
         return 0;
     }
     
-    private async Task<int> StartAsync(EnvironmentSettings env)
+    private async Task<int> StartAsync(EnvironmentSettings env, CancellationToken cancellationToken)
     {
-        var startResponse = await _iis.Applications.StartAsync(env.SiteId, env.AppId, _lifetime.CancellationToken);
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        cts.CancelAfter(ServiceCommandTimeout);
+
+        var startResponse = await _iis.Applications.StartAsync(env.SiteId, env.AppId, cts.Token);
         if (!startResponse.IsSuccessStatusCode)
         {
             AnsiConsole.Write(ApiErrorControl.From(startResponse));
@@ -130,19 +206,44 @@ public sealed class DeployCommand : AsyncCommand<DeployCommandSettings>
         AnsiConsole.MarkupLine(Msg.Ok("Service started"));
         return 0;
     }
+
+    /// <summary>
+    /// Restarts the service after a failed upload, so a failed deploy does not leave it down.
+    /// It does not use the CLI cancellation token: the restart must run even after Ctrl+C.
+    /// </summary>
+    private async Task RestartAfterFailedUploadAsync(EnvironmentSettings env, bool forceDelete)
+    {
+        AnsiConsole.MarkupLine(Msg.Warn("Deploy failed, restarting the service with the files currently on the server"));
+        if (forceDelete)
+            AnsiConsole.MarkupLine(Msg.Warn("--force-delete was set: the remote app may be empty or partially deployed"));
+
+        try
+        {
+            var startResult = await AnsiConsole.Status().StartAsync("Restarting service",
+                async _ => await StartAsync(env, CancellationToken.None)
+            );
+
+            if (startResult != 0)
+                AnsiConsole.MarkupLine(Msg.Err("Could not restart the service, start it manually"));
+        }
+        catch (Exception e)
+        {
+            _logger.LogDebug(e, "Restart failed");
+            AnsiConsole.MarkupLine(Msg.Err($"Could not restart the service, start it manually: {Markup.Escape(e.Message)}"));
+        }
+    }
     
     private async Task<int> UploadAsync(
         DeployCommandSettings settings,
-        ServiceSettings service,
+        DeployBundle bundle,
         ProgressContext ctx,
         EnvironmentSettings env
     )
     {
-        var tmpDir = await PrepareDeployDirectoryAsync(service, settings);
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.CancellationToken);
+        cts.CancelAfter(TimeSpan.FromSeconds(env.UploadTimeoutSeconds));
 
-        await using var stream = new MemoryStream();
-        ZipFile.CreateFromDirectory(tmpDir, stream);
-        stream.Position = 0;
+        await using var stream = File.OpenRead(bundle.ZipPath);
 
         var uploadTask = ctx.AddTask("Uploading bundle", maxValue: stream.Length);
         var unzipTask = ctx
@@ -155,6 +256,7 @@ public sealed class DeployCommand : AsyncCommand<DeployCommandSettings>
             uploadTask.Increment(e.BytesRead);
             if (uploadTask.IsFinished)
             {
+                _bundleSent = true;
                 uploadTask.StopTask();
                 unzipTask.StartTask();
             }
@@ -165,7 +267,7 @@ public sealed class DeployCommand : AsyncCommand<DeployCommandSettings>
             appId: env.AppId,
             forceDelete: settings.ForceDelete,
             bundle: new StreamPart(progress, "bundle.zip"),
-            cancellationToken: _lifetime.CancellationToken
+            cancellationToken: cts.Token
         );
         
         unzipTask.StopTask();
@@ -173,43 +275,16 @@ public sealed class DeployCommand : AsyncCommand<DeployCommandSettings>
         if (!deployResponse.IsSuccessStatusCode)
         {
             AnsiConsole.Write(ApiErrorControl.From(deployResponse));
+            AnsiConsole.WriteLine();
             return -1;
         }
         
         return 0;
     }
 
-    private async Task<string> PrepareDeployDirectoryAsync(ServiceSettings service, DeployCommandSettings settings)
+    private static string FormatBytes(long bytes)
     {
-        var ignores = await GetIgnoresAsync(service, settings);
-        
-        var tmpDir = Directory.CreateTempSubdirectory("wid_deploy_");
-        var files = Directory.EnumerateFiles(service.BundleDir, "*.*", SearchOption.AllDirectories);
-        
-        _logger.LogDebug("Created temporary directory {TmpDir}", tmpDir);
-        _logger.LogDebug("Ignoring files: {Ignores}", string.Join(", ", ignores));
-        
-        foreach (var file in files)
-        {
-            _logger.LogTrace("Handling file {File}", file);
-            
-            var isIgnored = ignores.Any(x => x.IsMatch(file));
-            if (isIgnored)
-            {
-                _logger.LogTrace("File {File} ignored", file);
-                continue;
-            }
-
-            var tmpFilePath = Path.Combine(tmpDir.FullName, file);
-            var tmpFileDir = Path.GetDirectoryName(tmpFilePath);
-            if (tmpFileDir is not null)
-                Directory.CreateDirectory(tmpFileDir);
-            
-            File.Copy(file, tmpFilePath);
-            _logger.LogTrace("Copied file {File} to {TmpFilePath}", file, tmpFilePath);
-        }
-
-        return Path.Combine(tmpDir.FullName, service.BundleDir);
+        return ByteSize.FromBytes(bytes).Humanize("0.##");
     }
 
     private async Task<List<Regex>> GetIgnoresAsync(ServiceSettings service, DeployCommandSettings settings)

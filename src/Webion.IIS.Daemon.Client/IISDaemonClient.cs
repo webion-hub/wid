@@ -21,4 +21,10 @@ public sealed class IISDaemonClient : IIISDaemonClient
         get => _client.BaseAddress;
         set => _client.BaseAddress = value;
     }
+
+    public TimeSpan Timeout
+    {
+        get => _client.Timeout;
+        set => _client.Timeout = value;
+    }
 }
